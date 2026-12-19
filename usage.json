@@ -1,0 +1,15 @@
+{
+  "workspace": "C:\\Users\\DELL\\band-work\\exposure-final-run",
+  "sessions": 3,
+  "models": {
+    "gpt-6.2-sol": {
+      "input": 226043,
+      "cache_write": 0,
+      "cache_read": 11430519,
+      "output": 51914,
+      "first": "2026-12-19T20:02:40.595Z",
+      "last": "2026-12-19T20:27:03.442Z",
+      "sessions": 3
+    }
+  }
+}
