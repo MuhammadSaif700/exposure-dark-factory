@@ -179,10 +179,8 @@ def deadline(day, severity):
             return day + duration
 
 
-def weight(day, deployment, advisory, fix_by):
-    return (deployment["criticality"] * advisory["severity"]
-            * (10 if advisory["exploited_day"] is not None else 1)
-            * (5 if day > fix_by else 1))
+def base_weight(criticality, severity, exploited):
+    return criticality * severity * (10 if exploited else 1)
 
 
 class Fleet:
@@ -198,7 +196,9 @@ class Fleet:
         self.open = {}
         self.plans = {}
         self.replies = {}
-        self.cached_summary = None
+        # Counts and pre-overdue weight by fix-by day. Advancing the day
+        # changes which buckets are overdue without walking the exposures.
+        self.risk_by_deadline = {}
         if reset is not None:
             for role in ("feed", "scanner", "ops"):
                 self.set_token((role, ""), reset[f"{role}_token"])
@@ -261,7 +261,6 @@ class Fleet:
         return 201, {"plan": dict(body, upgrades=self.upgrades(day, body["slots"]))}
 
     def apply(self, operation, target, body, response):
-        self.cached_summary = None
         self.day = body["day"]
         if operation == "release":
             self.releases[body["package"]][version(body["version"])] = body["version"]
@@ -274,22 +273,42 @@ class Fleet:
             for did, packages in self.running.items():
                 if package in packages and contains(ranges, packages[package][1]):
                     self.open[did][aid] = self.day
+                    self.adjust_risk(self.deployments[did], advisory, self.day, 1)
         elif operation == "exploited":
-            self.advisories[target] = response["advisory"]
-        elif operation in ("scan", "change"):
+            old, advisory = self.advisories[target], response["advisory"]
+            for did, exposures in self.open.items():
+                if target in exposures:
+                    deployment = self.deployments[did]
+                    opened = exposures[target]
+                    self.adjust_risk(deployment, old, opened, -1)
+                    self.adjust_risk(deployment, advisory, opened, 1)
+            self.advisories[target] = advisory
+        elif operation == "scan":
             deployment = response["deployment"]
+            old = self.open[target]
+            running = {entry["package"]: (entry["version"], version(entry["version"]))
+                       for entry in deployment["packages"]}
+            current = {
+                aid: old.get(aid, self.day)
+                for package, (_, installed) in running.items()
+                for aid, ranges in self.by_package.get(package, {}).items()
+                if contains(ranges, installed)
+            }
+            for aid in old.keys() - current.keys():
+                self.adjust_risk(deployment, self.advisories[aid], old[aid], -1)
+            for aid in current.keys() - old.keys():
+                self.adjust_risk(deployment, self.advisories[aid], current[aid], 1)
+            self.running[target] = running
+            self.open[target] = current
             self.deployments[target] = deployment
-            if operation == "scan":
-                old = self.open[target]
-                running = {entry["package"]: (entry["version"], version(entry["version"]))
-                           for entry in deployment["packages"]}
-                self.running[target] = running
-                self.open[target] = {
-                    aid: old.get(aid, self.day)
-                    for package, (_, current) in running.items()
-                    for aid, ranges in self.by_package.get(package, {}).items()
-                    if contains(ranges, current)
-                }
+        elif operation == "change":
+            old, deployment = self.deployments[target], response["deployment"]
+            if old["criticality"] != deployment["criticality"]:
+                for aid, opened in self.open[target].items():
+                    advisory = self.advisories[aid]
+                    self.adjust_risk(old, advisory, opened, -1)
+                    self.adjust_risk(deployment, advisory, opened, 1)
+            self.deployments[target] = deployment
         elif operation == "token":
             self.set_token(caller_for(body), body["token"])
         elif operation == "plan":
@@ -321,24 +340,39 @@ class Fleet:
                 })
         return {"exposures": found, "has_more": False}
 
+    def adjust_risk(self, deployment, advisory, opened, direction):
+        severity = advisory["severity"]
+        exploited = advisory["exploited_day"] is not None
+        fix_by = deadline(opened, severity)
+        count, flagged, risk = self.risk_by_deadline.get(fix_by, (0, 0, 0))
+        count += direction
+        if count == 0:
+            del self.risk_by_deadline[fix_by]
+        else:
+            self.risk_by_deadline[fix_by] = (
+                count, flagged + direction * exploited,
+                risk + direction * base_weight(deployment["criticality"], severity, exploited),
+            )
+
     def summary(self):
-        if self.cached_summary is not None:
-            return self.cached_summary
         result = {"day": self.day, "open_exposures": 0, "overdue": 0, "exploited_open": 0, "risk": 0}
-        for did, exposures in self.open.items():
-            result["open_exposures"] += len(exposures)
-            for aid, opened in exposures.items():
-                advisory = self.advisories[aid]
-                fix_by = deadline(opened, advisory["severity"])
-                result["overdue"] += self.day > fix_by
-                result["exploited_open"] += advisory["exploited_day"] is not None
-                result["risk"] += weight(self.day, self.deployments[did], advisory, fix_by)
-        self.cached_summary = result
+        for fix_by, (count, flagged, risk) in self.risk_by_deadline.items():
+            result["open_exposures"] += count
+            result["exploited_open"] += flagged
+            if self.day > fix_by:
+                result["overdue"] += count
+                risk *= 5
+            result["risk"] += risk
         return result
 
     def upgrades(self, day, slots):
         if slots == 0:
             return []
+
+        @cache
+        def exposure_score(severity, exploited, opened):
+            return (base_weight(1, severity, exploited)
+                    * (5 if day > deadline(opened, severity) else 1))
 
         @cache
         def releases_for(package):
@@ -394,20 +428,26 @@ class Fleet:
                         best = (score, releases[index])
             return best
 
+        @cache
+        def package_upgrades(installed, exposures):
+            by_package = defaultdict(list)
+            for aid, opened in exposures:
+                advisory = self.advisories[aid]
+                score = exposure_score(advisory["severity"], advisory["exploited_day"] is not None, opened)
+                by_package[advisory["package"]].append((aid, score))
+            return [
+                (package, best_release(package, current, tuple(sorted(by_package[package]))))
+                for package, (_, current) in installed
+                if package in by_package
+            ]
+
         candidates = []
         for did, exposures in self.open.items():
             deployment = self.deployments[did]
-            if day % 7 not in deployment["windows"]:
+            if not exposures or day % 7 not in deployment["windows"]:
                 continue
-            by_package = defaultdict(list)
-            for aid, opened in exposures.items():
-                advisory = self.advisories[aid]
-                fix_by = deadline(opened, advisory["severity"])
-                score = weight(day, deployment, advisory, fix_by) // deployment["criticality"]
-                by_package[advisory["package"]].append((aid, score))
-            for package, package_exposures in by_package.items():
-                current = self.running[did][package][1]
-                best = best_release(package, current, tuple(sorted(package_exposures)))
+            upgrades = package_upgrades(tuple(self.running[did].items()), tuple(exposures.items()))
+            for package, best in upgrades:
                 if best is not None:
                     score, target = best
                     candidates.append((-score * deployment["criticality"], did, package, target))
