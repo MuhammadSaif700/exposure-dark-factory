@@ -3,7 +3,9 @@
 **Event** Starfield Labs × BAND Dark Factory Buildathon 2026  
 **Track** Exposure, Stage 1  
 **Team Name:** Axeon
+
 **Team Members:** Eldi, Muhammad Saif, Uzma Batool, Faihaj
+
 **Reviewed service revision** `a5400a327b9d43b763645dcebc2fa9cec5b7288e`
 
 Exposure is an HTTP service for tracking software deployments and their advisory exposure. It reports fleet risk and recommends which upgrades to apply within the available maintenance windows and slots. Stage 1 includes durable state, idempotent mutations, and state export and import.
